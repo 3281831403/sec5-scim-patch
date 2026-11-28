@@ -30,7 +30,9 @@ def parse_patch(body):
 
     if not isinstance(data, Mapping):
         raise ValueError("patch body must be an object")
-    raw_ops = data.get("Operations") or []
+    if "Operations" not in data:
+        raise ValueError("Operations is required")
+    raw_ops = data["Operations"]
     if not isinstance(raw_ops, Sequence) or isinstance(raw_ops, (str, bytes)):
         raise ValueError("Operations must be a list")
 
@@ -40,12 +42,12 @@ def parse_patch(body):
             raise ValueError("each operation must be an object")
         name = raw.get("op")
         if not isinstance(name, str):
-            continue
-        name = name.strip().lower()
-        if name not in _OPS:
-            continue
+            raise ValueError("operation is missing a recognizable op")
+        normalized = name.strip().lower()
+        if normalized not in _OPS:
+            raise ValueError("unknown op: " + name)
         operation = dict(raw)
-        operation["op"] = name
+        operation["op"] = normalized
         path = operation.get("path")
         if path is not None and not isinstance(path, str):
             raise ValueError("path must be a string")
@@ -53,51 +55,100 @@ def parse_patch(body):
     return operations
 
 
+def _split_segments(path):
+    """Split a path on dots that are outside filters and quotes."""
+    parts = []
+    buf = []
+    depth = 0
+    in_quote = False
+    for char in path:
+        if char == '"' and depth > 0:
+            in_quote = not in_quote
+            buf.append(char)
+        elif char == "[" and not in_quote:
+            depth += 1
+            buf.append(char)
+        elif char == "]" and not in_quote:
+            depth -= 1
+            buf.append(char)
+        elif char == "." and depth == 0 and not in_quote:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(char)
+    parts.append("".join(buf))
+    return parts
+
+
 def _parse_path(path):
     """Split a patch path into (attribute, filter) segments."""
     if not isinstance(path, str) or not path.strip():
         raise ValueError("path must be a non-empty string")
     segments = []
-    for chunk in path.split("."):
-        if not chunk:
+    for chunk in _split_segments(path):
+        if not chunk.strip():
             raise ValueError("path contains an empty segment")
-        name = chunk.split("[")[0].strip()
-        if not name:
-            raise ValueError("path contains an empty segment")
-        segments.append((name, None))
+        if "[" in chunk or "]" in chunk:
+            match = _FILTER_RE.match(chunk)
+            if not match:
+                raise ValueError("invalid filter segment: " + chunk)
+            name = match.group("name").strip()
+            if not name:
+                raise ValueError("path contains an empty segment")
+            segments.append((name, (match.group("attr"), match.group("value"))))
+        else:
+            name = chunk.strip()
+            if not name:
+                raise ValueError("path contains an empty segment")
+            segments.append((name, None))
     return segments
 
 
-def _lookup(canonical, schema):
-    """Resolve a canonical path against the schema."""
-    if canonical in schema:
-        return canonical, schema[canonical]
-    raise ValueError("unknown attribute: " + canonical)
+def _resolve_key(names, schema):
+    """Resolve attribute names to a schema key using its case rules."""
+    candidates = [key for key in schema if key.count(".") == len(names) - 1]
+    for index, name in enumerate(names):
+        leaf = index == len(names) - 1
+        matched = []
+        for key in candidates:
+            part = key.split(".")[index]
+            if leaf and schema[key].get("caseExact"):
+                ok = part == name
+            else:
+                ok = part.lower() == name.lower()
+            if ok:
+                matched.append(key)
+        candidates = matched
+        if not candidates:
+            raise ValueError("unknown attribute: " + ".".join(names))
+    if len(candidates) > 1:
+        exact = [key for key in candidates if key.split(".")[-1] == names[-1]]
+        if exact:
+            candidates = exact
+    return candidates[0]
 
 
 def _target_spec(segments, schema):
     """Return the resolved segments and schema entry of a patch target."""
-    canonical = ".".join(name for name, _filter in segments)
-    key, spec = _lookup(canonical, schema)
-    names = key.split(".")
-    if len(names) != len(segments):
-        raise ValueError("unknown attribute: " + canonical)
+    names = [name for name, _filter in segments]
+    key = _resolve_key(names, schema)
+    canonical = key.split(".")
     resolved = [
-        (names[index], segments[index][1]) for index in range(len(segments))
+        (canonical[index], segments[index][1]) for index in range(len(segments))
     ]
-    return resolved, spec
+    return resolved, schema[key]
 
 
 def _check_op(op, schema):
     """Return a problem code for one operation, or None when acceptable."""
     if not isinstance(op, Mapping):
-        return "bad-op"
+        return "unknown-op"
     name = op.get("op")
     mode = name.strip().lower() if isinstance(name, str) else ""
+    if mode not in _OPS:
+        return "unknown-op"
     path = op.get("path")
-    if path is None or path == "":
-        if mode == "remove":
-            return None
+    if path is None or (isinstance(path, str) and not path.strip()):
         return "missing-path"
     if not isinstance(path, str):
         return "bad-path"
@@ -109,8 +160,10 @@ def _check_op(op, schema):
         _, spec = _target_spec(segments, schema)
     except ValueError:
         return "unknown-path"
-    if spec.get("readOnly"):
+    if spec.get("immutable") or spec.get("readOnly"):
         return "immutable-path"
+    if mode in ("add", "replace") and "value" not in op:
+        return "missing-value"
     return None
 
 
@@ -187,21 +240,29 @@ def _assign(container, name, filter_spec, spec, value, mode):
         if not isinstance(items, list):
             raise ValueError("filter on a non-list attribute: " + name)
         position = _match_index(items, filter_spec)
-        items[position] = copy.deepcopy(value)
+        element = items[position]
+        if (
+            mode == "add"
+            and isinstance(element, Mapping)
+            and isinstance(value, Mapping)
+        ):
+            merged = copy.deepcopy(dict(element))
+            merged.update(copy.deepcopy(dict(value)))
+            items[position] = merged
+        else:
+            items[position] = copy.deepcopy(value)
         return
 
     if spec.get("multiValued"):
         incoming = copy.deepcopy(value if isinstance(value, list) else [value])
-        existing = container.get(name)
-        if isinstance(existing, list):
-            existing.extend(incoming)
+        if mode == "add":
+            existing = container.get(name)
+            if isinstance(existing, list):
+                existing.extend(incoming)
+            else:
+                container[name] = incoming
         else:
             container[name] = incoming
-        return
-
-    if mode == "add" and name not in container:
-        container.clear()
-        container[name] = copy.deepcopy(value)
         return
 
     if (
@@ -222,25 +283,15 @@ def _apply_one(resource, op, schema):
     if code:
         raise ValueError(code)
 
-    raw = op.get("op")
-    mode = raw.strip().lower() if isinstance(raw, str) else ""
-    if mode not in _OPS:
-        return
-
-    path = op.get("path")
-    if path is None or path == "":
-        if mode == "remove":
-            return
-        raise ValueError("missing-path")
-
-    segments, spec = _target_spec(_parse_path(path), schema)
+    mode = op["op"].strip().lower()
+    segments, spec = _target_spec(_parse_path(op["path"]), schema)
 
     if mode == "remove":
         _remove(resource, segments)
         return
 
     value = op.get("value")
-    if value is None:
+    if mode == "replace" and value is None:
         _remove(resource, segments)
         return
 
@@ -261,19 +312,8 @@ def apply_patch(resource, ops, schema):
     if not isinstance(ops, Sequence) or isinstance(ops, (str, bytes)):
         raise ValueError("ops must be a sequence")
 
-    deferred = []
-    ordered = []
-    for op in ops:
-        mode = op.get("op") if isinstance(op, Mapping) else None
-        mode = mode.strip().lower() if isinstance(mode, str) else ""
-        if mode == "remove":
-            deferred.append(op)
-        else:
-            ordered.append(op)
-    ordered.extend(deferred)
-
     result = copy.deepcopy(dict(resource))
-    for op in ordered:
+    for op in ops:
         _apply_one(result, op, schema)
     return result
 
@@ -307,7 +347,6 @@ def apply_batch(items):
         raise ValueError("items must be a sequence")
 
     results = {}
-    shared = items[0].get("resource") if items else {}
     for item in items:
         if not isinstance(item, Mapping):
             raise ValueError("each item must be a mapping")
@@ -316,7 +355,9 @@ def apply_batch(items):
             raise ValueError("each item needs an id")
         try:
             updated = apply_patch(
-                shared, item.get("ops", []), item.get("schema", {})
+                item.get("resource", {}),
+                item.get("ops", []),
+                item.get("schema", {}),
             )
         except ValueError as exc:
             results[item_id] = {"ok": False, "reason": str(exc), "resource": None}
